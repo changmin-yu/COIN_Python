@@ -135,7 +135,8 @@ def random_binomial(p: Union[float, np.ndarray], n: Union[int, np.ndarray]):
     
     # Reshape result to match input shape
     result = result_flat.reshape(original_shape)
-    return result[0] if is_scalar else result
+    return np.asarray(result).item() if is_scalar else result
+
 
 
 def random_gamma(r: float):
@@ -231,7 +232,14 @@ def random_gamma_simple(a: Union[np.ndarray, float]):
         
     # Marsaglia and Tsang's method for a >= 1
     d = a_flat - 1.0/3
+    eps = 1e-12
+    d = np.asarray(d, dtype=float)
+    d = np.maximum(d, eps)          # verhindert d<=0
+    # optional: auch NaNs abfangen
+    d = np.where(np.isfinite(d), d, eps)
+
     c = 1.0 / np.sqrt(9*d)
+
     
     # Generate samples for all valid inputs
     valid_indices = np.where(valid_mask)[0]

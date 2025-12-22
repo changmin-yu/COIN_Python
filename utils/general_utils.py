@@ -41,6 +41,10 @@ def sample_num_tables_CRF(
     
     B, I, J = np.unique(max_tables.flatten(order="F"), return_index=True, return_inverse=True)
     
+    eps = 1e-300
+    weights = np.asarray(weights, dtype=float)
+    weights = np.clip(weights, eps, None)   # verhindert log(0)
+
     log_weights = np.log(weights)
     
     for i in range(len(B)):

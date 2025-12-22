@@ -610,6 +610,12 @@ class COIN:
         # p(y_t|x_t, c_t)
         coin_state["probability_state_feedback"] = norm(coin_state["state_feedback_mean"], np.sqrt(coin_state["state_feedback_var"])).pdf(coin_state["state_feedback"])
         
+        eps = 1e-300
+        coin_state["prior_probabilities"] = np.clip(coin_state["prior_probabilities"], eps, 1.0)
+        coin_state["probability_state_feedback"] = np.clip(coin_state["probability_state_feedback"], eps, None)
+        if coin_state.get("cues_exist", 0):
+            coin_state["cue_probabilities"] = np.clip(coin_state["cue_probabilities"], eps, 1.0)
+
         if coin_state["feedback_observed"][coin_state["trial"]]:
             p_c = np.log(coin_state["prior_probabilities"]) + np.log(coin_state["probability_state_feedback"])
             if coin_state["cues_exist"]:
@@ -1416,12 +1422,11 @@ class COIN:
         P = self.normalise_relabelled_variables(P, n_particles_used, S)
         
         if self.plot_state_given_context:
-            P["state_given_novel_context"] = np.tile(
-                np.nanmean(P["state_given_context"][:, :, -1], axis=1, keepdims=True), 
-                [1, num_trials, 1], 
-            )
+            # keep the novel-context slice as its own (state_values x trials x 1)
+            P["state_given_novel_context"] = P["state_given_context"][:, :, -1][..., None]
+            # keep only the known contexts on the left
             P["state_given_context"] = P["state_given_context"][:, :, :-1]
-        
+   
         return P, S
         
     def preallocate_memory(self, P: Dict[str, Any]):
@@ -1504,6 +1509,7 @@ class COIN:
         trial: int, 
         run: int, 
     ):
+        optimal_assignment = np.asarray(optimal_assignment).astype(int).reshape(-1)  # <-- FIX: force 1D
         C = optimal_assignment.size
         num_trials = len(self.perturbations)
         
@@ -1614,12 +1620,14 @@ class COIN:
         
         return P
     
-    def sum_along_dimension(self, X: np.ndarray, dim: int):
+    def sum_along_dimension(self, X: np.ndarray, dim: int = None, axis: int = None):
+        if dim is None:
+            dim = axis
         nan_inds = np.all(np.isnan(X), axis=dim)
         X = np.nansum(X, axis=dim)
         X[nan_inds] = np.nan
-        
         return X
+
     
     def integrate_over_runs(self, P: Dict[str, Any], S: Dict[str, Any]):
         if self.plot_state_given_context:
@@ -1716,14 +1724,16 @@ class COIN:
 
         return P
     
-    def weighted_sum_along_dimension(self, X: np.ndarray, S: Dict[str, Any], dim: int):
+    def weighted_sum_along_dimension(self, X: np.ndarray, S: Dict[str, Any], dim: int = None, axis: int = None):
+        if dim is None:
+            dim = axis
         nan_inds = np.all(np.isnan(X), axis=dim)
         shape = [1] * X.ndim
         shape[dim] = S["weights"].size
         X = np.nansum(X * np.reshape(S["weights"], shape), axis=dim)
         X[nan_inds] = np.nan
-        
         return X
+
     
     def normalise_relabelled_variables(
         self, 
@@ -1797,7 +1807,33 @@ class COIN:
             ax[1].set_xlabel("trials")
             
             fig.savefig(os.path.join(self.fig_dir, "state_given_contexts.png"))
-        
+
+            # ---- Option B: add a line showing the peak of novel-context distribution ----
+            novel = P["state_given_novel_context"][:, :, 0]  # (state_values, trials)
+
+        # normalise per trial
+        den = np.nansum(novel, axis=0)  # (trials,)
+        valid = np.isfinite(den) & (den > 0)
+
+        peak_state = np.full(novel.shape[1], np.nan)
+
+        novel_norm = np.full_like(novel, np.nan)
+        novel_norm[:, valid] = novel[:, valid] / den[valid][None, :]
+
+        if np.any(valid):
+            peak_idx = np.nanargmax(novel_norm[:, valid], axis=0)   # only valid trials
+            peak_state[valid] = self.state_values[peak_idx]
+
+        # convert state value -> pixel y coordinate so it overlays on the heatmap
+        n_pixels = len(self.state_values)
+        y_lims = [self.state_values[0], self.state_values[-1]]
+        peak_y = self.map_to_pixel_space(n_pixels, y_lims, peak_state)
+
+        ax[1].plot(np.arange(novel.shape[1]), peak_y, linewidth=2)
+
+
+
+
         if self.plot_predicted_probabilities:
             fig, ax = plt.subplots(1, 1, figsize=(5, 5))
             ax.plot(P["predicted_probabilities"][:, -1], color=colors["new_context"][0], linewidth=lw)
@@ -1817,8 +1853,8 @@ class COIN:
         
         if self.plot_responsibilities:
             fig, ax = plt.subplots(1, 2, figsize=(12, 5))
-            for context in range(np.max(P["mode_number_of_contexts"])):
-                ax[0].plot(P["known_context_responsibilties"][:, context], color=colors["contexts"][context, :], linewidth=lw)
+            for context in range(int(np.nanmax(P["mode_number_of_contexts"]))):
+                ax[0].plot(P["known_context_responsibilities"][:, context], color=colors["contexts"][context, :], linewidth=lw)
             ax[0].set_xlim(0, num_trials)
             ax[0].set_ylim(-0.1, 1.1)
             ax[0].set_xticks([0, num_trials])
@@ -2153,7 +2189,10 @@ class COIN:
             ax = plt.gca()
         data = np.zeros((X.shape[0], X.shape[1], 3))
         for context in range(X.shape[2]):
-            intensity = X[:, :, context] / np.max(X[:, :, context])
+            mx = np.nanmax(X[:, :, context])
+            if (not np.isfinite(mx)) or (mx <= 0):
+                continue
+            intensity = X[:, :, context] / mx
             for rgb in range(3):
                 data[:, :, rgb] = np.nansum(
                     np.concatenate([data[:, :, rgb][..., None], ((1-rgb_colors[context][rgb]) * intensity)[..., None]], axis=2), 
@@ -2162,6 +2201,7 @@ class COIN:
         if y_lim[0] < y_lim[1]:
             data = data[::-1]
         data = 1 - data
+        data = np.clip(data, 0.0, 1.0)
         
         ax.imshow(data)
         n_pixels = X.shape[0]

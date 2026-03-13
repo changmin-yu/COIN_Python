@@ -283,24 +283,33 @@ def random_dirichlet(R: np.ndarray):
     return gamma_samples / np.sum(gamma_samples, axis=0, keepdims=True)
 
 
-def random_dirichlet_fast(R: np.ndarray):
+def random_dirichlet_fast(R: np.ndarray, eps: float = 1e-300):
     R = np.asarray(R, dtype=np.float64)
     if R.ndim != 2:
         raise ValueError("Input R must be a 2D array")
-    
-    C, N = R.shape
-    valid_inds = R > 0
-    if np.any(~valid_inds.any(axis=0)):
-        raise ValueError("All columns of R must have at least one positive entry")
-    
-    gammas = np.zeros((C, N), dtype=np.float64)
-    gammas[valid_inds] = np.random.gamma(R[valid_inds], scale=1.0)
-    gammas_rs = gammas.sum(axis=0, keepdims=True)
-    
-    dirichlet_samples = np.divide(gammas, gammas_rs, out=np.zeros_like(gammas), where=(gammas_rs>0))
-    dirichlet_samples[~valid_inds] = 0.0
 
+    C, N = R.shape
+
+    # clip, damit Gamma(shape=0) nicht problematisch wird
+    R_pos = np.clip(R, eps, None)
+
+    gammas = np.random.gamma(R_pos, scale=1.0)
+    gammas_rs = gammas.sum(axis=0, keepdims=True)
+
+    # wenn Summe 0 oder nicht-finite -> fallback auf uniform
+    bad = (gammas_rs <= 0) | (~np.isfinite(gammas_rs))
+    if np.any(bad):
+        bad_cols = bad[0]
+        gammas[:, bad_cols] = 1.0
+        gammas_rs[:, bad_cols] = float(C)
+
+    dirichlet_samples = gammas / gammas_rs
+
+    # Optional: Wenn du wirklich "harte Masken" brauchst (0 bleibt 0),
+    # dann kannst du danach wieder maskieren und renormalisieren.
+    # Aber das ist oft die Ursache für Nullspalten.
     return dirichlet_samples
+
 
 
 def stationary_distribution(transmat: np.ndarray):

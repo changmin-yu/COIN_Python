@@ -1,22 +1,3 @@
-"""
-Copyright (c) 2024 Changmin Yu
-
-This file is part of COIN_Python.
-
-COIN_Python is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
-
-COIN_Python is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License
-along with COIN_Python. If not, see <https://www.gnu.org/licenses/>.
-"""
-
 
 from typing import Optional, List, Dict, Any
 
@@ -31,6 +12,8 @@ from math import factorial
 
 import matplotlib.pyplot as plt
 from matplotlib.cm import get_cmap
+from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
 
 from tqdm import trange
 
@@ -131,7 +114,7 @@ class COIN:
         sigma_process_noise: float = 0.0089, 
         sigma_sensory_noise: float = 0.03, 
         sigma_motor_noise: float = 0.0182, 
-        prior_mean_retention: float = 0.9425, 
+        prior_mean_retention: float = 0.9425, # habe 0.99 verwendet
         prior_precision_retention: float = 837.1 ** 2, 
         prior_precision_drift: float = 1.2227e3 ** 2, 
         gamma_context: float = 0.1, 
@@ -146,11 +129,11 @@ class COIN:
         cues: Optional[np.ndarray] = None, 
         stationary_trials: List[int] = [], 
         # runs
-        runs: int = 1, 
+        runs: int = 5, 
         # parllel processing
         max_cores: int = 1, 
         # model implementation
-        particles: int = 100, 
+        particles: int = 200, 
         max_contexts: int = 10, 
         # measured adaptation
         adaptation: Optional[np.ndarray] = None, 
@@ -207,7 +190,9 @@ class COIN:
         self.alpha_cue = alpha_cue # alpha_e (eq. 9)
         self.infer_bias = infer_bias # infer context-specific bias in modelling visuomotor learning
         self.prior_precision_bias = prior_precision_bias # 1/sigma_b^2 (eq. 20)
-        
+        self.cue_weight = 20  # z.B. 2.0, 5.0, 10.0 testen
+        #habe 20 verwendet damit context schnell auch von cues abgeleitet wrid
+
         self.perturbations = perturbations
         self.cues = cues
         self.stationary_trials = stationary_trials
@@ -272,6 +257,8 @@ class COIN:
         
         if self.cues is not None:
             self.cues = check_cue_labels(self.cues, self.perturbations)
+            self.cues = self.cues.astype(int)
+            self.cues = self.cues - int(np.min(self.cues))  # macht z.B. [1,2] -> [0,1]
         
         temp = []
         
@@ -408,6 +395,10 @@ class COIN:
         return coin_state
     
     def initialise_coin(self):
+        """Erstellt und initialisiert das Dictionary coin_state, das den kompletten internen 
+        Zustand des COIN-Modells (pro Particle) enthält: Trial-Zähler, Kontext- und 
+        Cue-Statistiken, Parameter-Prior/Posterior-Zwischenstände sowie Startwerte für Zustände."""
+
         coin_state = {}
         
         # number of trials
@@ -448,8 +439,10 @@ class COIN:
             coin_state["Q"] = 0
             
             # cue emission counts
-            coin_state["n_cue"] = np.zeros((self.max_contexts + 1, np.max(self.cues) + 1, self.particles))
-            
+            #änderung
+            n_cues = int(np.max(self.cues)) + 2  # +1 observed range, +1 novel cue slot
+            coin_state["n_cue"] = np.zeros((self.max_contexts + 1, n_cues, self.particles), dtype=int)
+                        
         # sufficient statistics for the parameters of the state dynamics function
         coin_state["dynamics_ss_1"] = np.zeros((self.max_contexts + 1, self.particles, 2))
         coin_state["dynamics_ss_2"] = np.zeros((self.max_contexts + 1, self.particles, 2, 2))
@@ -511,8 +504,20 @@ class COIN:
                     ]
                 coin_state["cue_probabilities"] = cue_probabilities
             
-            coin_state["predicted_probabilities"] = coin_state["prior_probabilities"] * coin_state["cue_probabilities"]
-            coin_state["predicted_probabilities"] = coin_state["predicted_probabilities"] / np.sum(coin_state["predicted_probabilities"], axis=0, keepdims=True)
+            eps = 1e-300
+            cue = np.clip(coin_state["cue_probabilities"], eps, 1.0)
+
+            pred = coin_state["prior_probabilities"] * (cue ** self.cue_weight)
+
+            den = np.sum(pred, axis=0, keepdims=True)
+            bad = (den <= 0) | (~np.isfinite(den))
+            if np.any(bad):
+                pred[:, bad[0]] = coin_state["prior_probabilities"][:, bad[0]]
+                den = np.sum(pred, axis=0, keepdims=True)
+
+            coin_state["predicted_probabilities"] = pred / den
+
+
         else:
             coin_state["predicted_probabilities"] = coin_state["prior_probabilities"]
             
@@ -619,11 +624,11 @@ class COIN:
         if coin_state["feedback_observed"][coin_state["trial"]]:
             p_c = np.log(coin_state["prior_probabilities"]) + np.log(coin_state["probability_state_feedback"])
             if coin_state["cues_exist"]:
-                p_c += np.log(coin_state["cue_probabilities"])
+                p_c += self.cue_weight * np.log(coin_state["cue_probabilities"])
         else:
             p_c = np.log(coin_state["prior_probabilities"])
             if coin_state["cues_exist"]:
-                p_c += np.log(coin_state["cue_probabilities"])
+                p_c += self.cue_weight * np.log(coin_state["cue_probabilities"])
         
         log_weights = log_sum_exp(p_c, axis=0) # log p(y_t, q_t) (marginalise out contexts)
 
@@ -723,6 +728,12 @@ class COIN:
     
     def update_belief_about_states(self, coin_state: Dict[str, Any]):
         # algorithm 3 (Kalman filtering)
+# update_belief_about_states:
+#   Kalman measurement update for each context/particle. If feedback y_t is observed,
+#   compute Kalman gain K = P / S and update filtered mean/variance using the
+#   prediction error (y_t - ŷ_t) gated by the currently sampled context (H[c]).
+#   If no feedback is available, keep the predicted state (no correction).
+
         coin_state["Kalman_gains"] = coin_state["state_var"] / coin_state["state_feedback_var"]
         if coin_state["feedback_observed"][coin_state["trial"]]:
             coin_state["state_filtered_mean"] = coin_state["state_mean"] + coin_state["Kalman_gains"] * coin_state["prediction_error"] * coin_state["H"][coin_state["context"]-1, :].T
@@ -734,6 +745,10 @@ class COIN:
         return coin_state
     
     def sample_states(self, coin_state: Dict[str, Any]):
+#   Draw concrete latent state samples for learning. For previously instantiated
+#   contexts, sample x_{t-1} via a lag-1 smoother (fixed-lag forward-backward),
+#   then sample x_t conditioned on x_{t-1} and (if observed) y_t. For newly created
+#   contexts, sample directly from the filtering posterior N(x̄_filt, P_filt).
         n_new_x = len(coin_state["p_new_x"])
         inds_old_x = [coin_state["context"][coin_state["p_old_x"]]-1, coin_state["p_old_x"]]
         inds_new_x = [coin_state["context"][coin_state["p_new_x"]]-1, coin_state["p_new_x"]]
@@ -770,6 +785,12 @@ class COIN:
     
     def update_sufficient_statistics_for_parameters(self, coin_state: Dict[str, Any]):
         # update sufficient statistics for the parameters of the global transition probabilities
+# update_sufficient_statistics_for_parameters:
+#   Updates the model's sufficient statistics after each trial. This prepares the
+#   posterior updates for (i) global context transitions, (ii) global cue emission
+#   probabilities (if cues exist), (iii) state dynamics parameters (retention/drift;
+#   only after the first trials), and (iv) observation bias statistics (if inferred
+#   and feedback is observed).
         coin_state = self.update_sufficient_statistics_global_transition_probabilities(coin_state)
         
         # update sufficient statistics for the parameters of the global cue probabilities
@@ -786,6 +807,11 @@ class COIN:
         return coin_state
     
     def store_variables(self, coin_state: Dict[str, Any]):
+#   Optional diagnostics/logging. Computes summary quantities in the MAP context
+#   per particle (argmax responsibilities), e.g. Kalman gain / state / predicted
+#   probability under c*. Then stores remaining variables requested in self.store.
+#   Note: variables intended "before resampling" are logged in resample_particles().
+
         if "Kalman_gain_given_cstar1" in self.store:
             max_inds = np.argmax(coin_state["responsibilities"], axis=0)
             coin_state["Kalman_gain_given_cstar1"] = np.mean(coin_state["Kalman_gains"][max_inds, np.arange(self.particles)], axis=0)
@@ -815,6 +841,11 @@ class COIN:
         return coin_state
         
     def sample_parameters(self, coin_state: Dict[str, Any]):
+#   Gibbs-like parameter refresh step. Samples global transition base measure (DP),
+#   builds local transition matrices, (optionally) samples global cue base measure
+#   and updates local cue matrices, then samples state dynamics parameters and
+#   (optionally) observation bias. If bias is not inferred, set bias = 0.
+
         # sample global transition probabilities
         coin_state = self.sample_global_transition_probabilities(coin_state)
         
@@ -841,6 +872,10 @@ class COIN:
     
     def sample_global_transition_probabilities(self, coin_state: Dict[str, Any]):
         # global context DP (eq. 7)
+#   Samples the global context base distribution beta (DP/CRF). Uses transition
+#   counts n_context and (optionally) CRF table sampling to form a Dirichlet
+#   posterior; includes "stickiness"/self-transition bias via kappa (and optional
+#   rho_context loyalty-customer adjustment) before sampling beta.
         if coin_state["trial"] == 0:
             coin_state["global_transition_probabilities"] = np.zeros((self.max_contexts+1, self.particles))
             coin_state["global_transition_probabilities"][0, :] = 1.
@@ -907,9 +942,16 @@ class COIN:
     def sample_global_cue_probabilities(self, coin_state: Dict[str, Any]):
         # global cue DP (eq. 9)
         # similar to sample_global_transition_probabilities but without self-transition bias ("loyalty customers")
+#   Same idea for cues (global cue base distribution). Uses cue counts n_cue and
+#   CRF table sampling to form a Dirichlet posterior; no stickiness term here.
+
         if coin_state["trial"] == 0:
-            coin_state["global_cue_probabilities"] = np.zeros((np.max(self.cues)+1, self.particles))
+            n_cues = int(np.max(self.cues)) + 2
+            coin_state["global_cue_probabilities"] = np.zeros((n_cues, self.particles))
             coin_state["global_cue_probabilities"][0, :] = 1.0
+            coin_state["global_cue_posterior"] = np.zeros((n_cues, self.particles))
+            coin_state["global_cue_posterior"][0, :] = 1.0
+            
         else:
             # sample the number of tables in restaurant i serving dish j
             if not self.sample_crf_stirling:
@@ -924,7 +966,8 @@ class COIN:
                 )
             
             # sample beta_e
-            coin_state["global_cue_posterior"] = np.reshape(np.sum(coin_state["m_cue"], axis=0), (np.max(self.cues)+1, self.particles))
+            n_cues = int(np.max(self.cues)) + 2
+            coin_state["global_cue_posterior"] = np.sum(coin_state["m_cue"], axis=0)  # already (n_cues, particles)
             coin_state["global_cue_posterior"][coin_state["Q"]+1, np.arange(self.particles)] = self.gamma_cue
             
             if self.simple_sampling:
@@ -936,6 +979,10 @@ class COIN:
     
     def update_local_transition_matrix(self, coin_state: Dict[str, Any]):
         # local context DP (eq. 8)
+#   Forms per-particle local transition matrices:
+#       P_local(i->j) ∝ alpha_context * beta_global(j) + n_context(i->j) + kappa*I
+#   then normalizes and masks contexts with zero mass under beta_global. Optionally
+#   computes stationary context probabilities for logging.
         coin_state["local_transition_matrix"] = np.reshape(
             self.alpha_context * coin_state["global_transition_probabilities"], 
             [1, self.max_contexts + 1, self.particles], 
@@ -961,9 +1008,15 @@ class COIN:
     
     def update_local_cue_matrix(self, coin_state: Dict[str, Any]):
         # local cue DP (eq. 9)
+# update_local_cue_matrix:
+#   Forms per-particle local cue emission matrices:
+#       P_local(cue|context) ∝ alpha_cue * beta_cue_global(cue) + n_cue(context,cue)
+#   then normalizes and masks contexts with zero mass under the global transition
+#   distribution.
+        n_cues = int(np.max(self.cues)) + 2
         coin_state["local_cue_matrix"] = np.reshape(
-            self.alpha_cue * coin_state["global_cue_probabilities"], 
-            (1, np.max(self.cues) + 1, self.particles)
+            self.alpha_cue * coin_state["global_cue_probabilities"],
+            (1, n_cues, self.particles)
         ) + coin_state["n_cue"]
         coin_state["local_cue_matrix"] = coin_state["local_cue_matrix"] / np.sum(
             coin_state["local_cue_matrix"], axis=1, keepdims=True, 
@@ -1463,10 +1516,10 @@ class COIN:
                 (np.max(mode_number_of_contexts), np.max(mode_number_of_contexts)+1, num_trials, self.runs), np.nan
             )
         if self.plot_global_cue_probabilities:
-            P["global_cue_probabilities"] = np.full((num_trials, np.max(self.cues)+1, self.runs), np.nan)
+            P["global_cue_probabilities"] = np.full((num_trials, np.max(self.cues)+2, self.runs), np.nan)
         if self.plot_local_cue_probabilities:
             P["local_cue_probabilities"] = np.full(
-                (np.max(mode_number_of_contexts), np.max(self.cues)+1, num_trials, self.runs), np.nan
+                (np.max(mode_number_of_contexts), np.max(self.cues)+2, num_trials, self.runs), np.nan
             )
         if self.plot_state:
             P["state"] = np.full((self.state_values.size, num_trials, self.runs), np.nan)
@@ -1523,13 +1576,18 @@ class COIN:
                 S["runs"][run]["predicted_probabilities"][optimal_assignment, particle, trial+1] = S["runs"][run]["predicted_probabilities"][:C, particle, trial+1]
         
         if self.plot_responsibilities:
-            if (trial == 0) or novel_context:
-                S["runs"][run]["responsibilities"][np.concatenate([np.arange(C-1), np.array([C])]), particle, trial] = \
-                    S["runs"][run]["responsibilities"][optimal_assignment, particle, trial]
-                S["runs"][run]["responsibilities"][C-1, particle, trial] = np.nan
-            else:
-                S["runs"][run]["responsibilities"][np.arange(C+1), particle, trial] = \
-                    S["runs"][run]["responsibilities"][np.concatenate([optimal_assignment, np.array([C])]), particle, trial]
+            # responsibilities has length >= C+1 (C known + 1 "novel/tail" slot at index C)
+            r_old = S["runs"][run]["responsibilities"][:(C+1), particle, trial].copy()
+
+            # clear first C+1 entries
+            S["runs"][run]["responsibilities"][:(C+1), particle, trial] = np.nan
+
+            # permute known contexts (same convention as predicted_probabilities relabelling)
+            S["runs"][run]["responsibilities"][optimal_assignment, particle, trial] = r_old[:C]
+
+            # keep novel-context responsibility (tail mass) in slot C
+            S["runs"][run]["responsibilities"][C, particle, trial] = r_old[C]
+            
         if self.plot_stationary_probabilities:
             S["runs"][run]["stationary_probabilities"][optimal_assignment, particle, trial] = S["runs"][run]["stationary_probabilities"][:C, particle, trial]
         if self.plot_retention_given_context or self.plot_drift_given_context:
@@ -1614,9 +1672,16 @@ class COIN:
             P["local_transition_probabilities"][:C, np.concatenate([np.arange(C), np.array([novel_context])]), trial, run] = \
                 np.sum(S["runs"][run]["local_transition_matrix"][:C, :(C+1), particles, trial], axis=2)
         if self.plot_local_cue_probabilities:
-            P["local_cue_probabilities"][
-                :C, np.concatenate([np.arange(np.max(self.cues[:trial])), np.array([np.max(self.cues)+1])]), trial, run
-            ] = np.sum(S["runs"][run]["local_cue_matrix"][:C, :(np.max(self.cues[:trial])+1), particles, trial], axis=2)
+            m = int(np.max(self.cues[: trial + 1]))          # inkl. trial, robust für trial=0
+            novel_idx = m + 1            # "novel cue"-Slot
+            cue_cols = np.concatenate([np.arange(m + 1), np.array([novel_idx])])
+
+            # local_cue_matrix: (contexts, cues, particles, trials)
+            lcm_t = S["runs"][run]["local_cue_matrix"][:C, :, :, trial]     # (C, n_cues, P)
+            lcm_t = np.take(lcm_t, cue_cols, axis=1)                        # (C, len(cue_cols), P)
+            lcm_t = np.take(lcm_t, particles, axis=2)                       # (C, len(cue_cols), len(particles))
+
+            P["local_cue_probabilities"][:C, cue_cols, trial, run] = np.sum(lcm_t, axis=2)
         
         return P
     
@@ -1652,13 +1717,23 @@ class COIN:
             P["local_transition_probabilities"]=  self.weighted_sum_along_dimension(
                 P["local_transition_probabilities"], S, dim=3, 
             )
+
         if self.plot_global_cue_probabilities:
             for n in range(self.runs):
                 for i in range(len(self.perturbations)):
-                    alpha = S["runs"][n]["global_cue_posterior"][:(np.max(self.cues[:i])+1), :, i]
-                    P["global_cue_probabilities"][i, np.concatenate([np.arange(np.max(self.cues[:i])), np.array([np.max(self.cues)+1])]), n] = \
-                        np.sum(alpha / np.sum(alpha, axis=0, keepdims=True), axis=1)
+                    # höchste beobachtete Cue-ID bis inkl. i
+                    m = int(np.max(self.cues[: i + 1]))
+                    novel_idx = m + 1  # dynamischer novel-slot
+
+                    # posterior alpha enthält explizit Masse für novel_idx (via gamma_cue)
+                    alpha = S["runs"][n]["global_cue_posterior"][: (novel_idx + 1), :, i]  # (novel_idx+1, particles)
+                    probs = alpha / np.sum(alpha, axis=0, keepdims=True)                  # normalize per particle
+
+                    cols = np.arange(novel_idx + 1)  # 0..m plus novel_idx
+                    P["global_cue_probabilities"][i, cols, n] = np.sum(probs, axis=1)
+
             P["global_cue_probabilities"] = self.weighted_sum_along_dimension(P["global_cue_probabilities"], S, axis=2)
+
         if self.plot_local_cue_probabilities:
             P["local_cue_probabilities"] = self.weighted_sum_along_dimension(P["local_cue_probabilities"], S, axis=3)
         
@@ -1733,7 +1808,7 @@ class COIN:
         X = np.nansum(X * np.reshape(S["weights"], shape), axis=dim)
         X[nan_inds] = np.nan
         return X
-
+    
     
     def normalise_relabelled_variables(
         self, 
@@ -1750,8 +1825,17 @@ class COIN:
             P["predicted_probabilities"][1:, :] = P["predicted_probabilities"][1:, :] / Z[:-1]
         if self.plot_responsibilities:
             P["responsibilities"] = P["responsibilities"] / Z[None]
-            P["novel_context_responsibility"] = P["responsibilities"][:, -1]
-            P["known_context_responsibilities"] = P["responsibilities"][:, :-1]
+            P["responsibilities"] = np.nan_to_num(P["responsibilities"], nan=0.0, posinf=0.0, neginf=0.0)
+
+            # WICHTIG: auf der letzten Achse (Kontext-Achse) schneiden
+            P["novel_context_responsibility"] = P["responsibilities"][..., -1]
+            P["known_context_responsibilities"] = P["responsibilities"][..., :-1]
+
+            print("responsibilities shape:", np.asarray(P["responsibilities"]).shape)
+            print("known shape:", np.asarray(P["known_context_responsibilities"]).shape)
+            print("novel shape:", np.asarray(P["novel_context_responsibility"]).shape)
+ #           P["novel_context_responsibility"] = P["responsibilities"][:, -1]
+ #           P["known_context_responsibilities"] = P["responsibilities"][:, :-1]
         if self.plot_stationary_probabilities:
             P["stationary_probabilities"] = P["stationary_probabilities"] / Z[None]
         if self.plot_retention_given_context:
@@ -1811,25 +1895,25 @@ class COIN:
             # ---- Option B: add a line showing the peak of novel-context distribution ----
             novel = P["state_given_novel_context"][:, :, 0]  # (state_values, trials)
 
-        # normalise per trial
-        den = np.nansum(novel, axis=0)  # (trials,)
-        valid = np.isfinite(den) & (den > 0)
+            # normalise per trial
+            den = np.nansum(novel, axis=0)  # (trials,)
+            valid = np.isfinite(den) & (den > 0)
 
-        peak_state = np.full(novel.shape[1], np.nan)
+            peak_state = np.full(novel.shape[1], np.nan)
 
-        novel_norm = np.full_like(novel, np.nan)
-        novel_norm[:, valid] = novel[:, valid] / den[valid][None, :]
+            novel_norm = np.full_like(novel, np.nan)
+            novel_norm[:, valid] = novel[:, valid] / den[valid][None, :]
 
-        if np.any(valid):
-            peak_idx = np.nanargmax(novel_norm[:, valid], axis=0)   # only valid trials
-            peak_state[valid] = self.state_values[peak_idx]
+            if np.any(valid):
+                peak_idx = np.nanargmax(novel_norm[:, valid], axis=0)   # only valid trials
+                peak_state[valid] = self.state_values[peak_idx]
 
-        # convert state value -> pixel y coordinate so it overlays on the heatmap
-        n_pixels = len(self.state_values)
-        y_lims = [self.state_values[0], self.state_values[-1]]
-        peak_y = self.map_to_pixel_space(n_pixels, y_lims, peak_state)
+            # convert state value -> pixel y coordinate so it overlays on the heatmap
+            n_pixels = len(self.state_values)
+            y_lims = [self.state_values[0], self.state_values[-1]]
+            peak_y = self.map_to_pixel_space(n_pixels, y_lims, peak_state)
 
-        ax[1].plot(np.arange(novel.shape[1]), peak_y, linewidth=2)
+            ax[1].plot(np.arange(novel.shape[1]), peak_y, linewidth=2)
 
 
 
@@ -1853,24 +1937,160 @@ class COIN:
         
         if self.plot_responsibilities:
             fig, ax = plt.subplots(1, 2, figsize=(12, 5))
-            for context in range(int(np.nanmax(P["mode_number_of_contexts"]))):
-                ax[0].plot(P["known_context_responsibilities"][:, context], color=colors["contexts"][context, :], linewidth=lw)
-            ax[0].set_xlim(0, num_trials)
+
+            known = np.asarray(P["known_context_responsibilities"])
+            novel = np.asarray(P["novel_context_responsibility"])
+
+            print("raw known shape:", known.shape)
+            print("raw novel shape:", novel.shape)
+            print("novel raw shape:", novel.shape)
+            print("novel raw:", novel)
+
+            # --- known: auf (trials, contexts) bringen ---
+            if known.ndim == 3:
+                # erwarteter Fall bei dir: (runs, trials, contexts)
+                if known.shape[0] == 1:
+                    known = known[0]  # -> (339, 5)
+                else:
+                    known = known[0]  # oder gewünschten run wählen
+            elif known.ndim != 2:
+                raise ValueError(f"Unexpected known_context_responsibilities shape: {known.shape}")
+
+            # Falls transponiert: (contexts, trials) -> (trials, contexts)
+            if known.shape[0] < known.shape[1] and known.shape[0] <= 20:
+                # heuristisch: wenige Kontexte, viele Trials
+                known = known.T
+
+            print("known normalized shape:", known.shape)
+
+            # --- novel: auf (trials,) bringen ---
+            if novel.ndim == 3:
+                if novel.shape[0] == 1:
+                    novel = novel[0]
+            novel = np.squeeze(novel)
+
+            print("novel normalized shape:", np.shape(novel))
+
+            # Anzahl Trials aus den Daten nehmen (bei dir 339, nicht 340)
+            num_trials_plot = known.shape[0]
+
+            # Anzahl Kontexte bestimmen
+            n_ctx_mode = int(np.nanmax(P["mode_number_of_contexts"]))
+
+            # Falls "mode_number_of_contexts" eigentlich ein Max-Index ist, evtl. +1 nötig.
+            # Zuerst konservativ wie Original:
+            n_ctx_plot = min(n_ctx_mode, known.shape[1])
+
+            # Wenn nichts geplottet würde, fallback testen:
+            if n_ctx_plot == 0 and known.shape[1] > 0:
+                n_ctx_plot = known.shape[1]
+
+            print("n_ctx_mode:", n_ctx_mode, "| n_ctx_plot:", n_ctx_plot)
+
+            # known responsibilities plotten
+            for context in range(n_ctx_plot):
+                y = known[:, context]
+                if np.all(np.isnan(y)):
+                    print(f"context {context}: all NaN -> skipped")
+                    continue
+                ax[0].plot(y, color=colors["contexts"][context, :], linewidth=max(lw, 1))
+
+            ax[0].set_xlim(0, num_trials_plot)
             ax[0].set_ylim(-0.1, 1.1)
-            ax[0].set_xticks([0, num_trials])
+            ax[0].set_xticks([0, num_trials_plot])
             ax[0].set_yticks([0, 1])
             ax[0].set_xlabel("trials")
             ax[0].set_ylabel("known context responsibility")
-            
-            ax[1].plot(P["novel_context_responsibility"], color=colors["new_context"][0], linewidth=lw)
-            ax[1].set_xlim(0, num_trials)
+
+            # --- rechter Plot: Memory-Creation-Peaks + farbige Punkte (farbkonsistent mit linkem Plot) ---
+
+            mnc = np.asarray(P["mode_number_of_contexts"]).astype(float).squeeze()
+
+            T = num_trials_plot
+            if mnc.size > T:
+                mnc = mnc[:T]
+            elif mnc.size < T:
+                pad_val = mnc[-1] if mnc.size > 0 else 0.0
+                mnc = np.pad(mnc, (0, T - mnc.size), constant_values=pad_val)
+
+            # Peaks = Trial, an dem Anzahl Kontexte steigt (inkl. initialem Kontext bei t=0)
+            dm = np.diff(mnc, prepend=0)
+            peak_idx = np.where(dm > 0)[0]
+
+            print("memory creation peaks at trials:", peak_idx)
+
+            # 1) Graue vertikale Linien
+            peak_y = np.ones(len(peak_idx), dtype=float)
+            ax[1].vlines(
+                peak_idx, 0, peak_y,
+                color="0.65", linewidth=max(lw, 1.5), zorder=1
+            )
+
+            # 2) Farbige Punkte: Kontextfarbe aus dem linken Plot ableiten
+            #    -> Wir suchen nach dem Peak in einem kleinen Zeitfenster den dominanten (noch nicht zugeordneten) Kontext.
+            ctx_colors = np.asarray(colors["contexts"])
+            assigned_contexts = set()
+            peak_contexts = []
+
+            window = 8  # kleines Suchfenster nach dem Peak; ggf. 5-15 testen
+
+            for p in peak_idx:
+                t0 = int(max(0, p))
+                t1 = int(min(T, p + window + 1))  # [p, p+window]
+                segment = known[t0:t1, :n_ctx_plot]  # shape: (fenster, n_ctx_plot)
+
+                if segment.size == 0:
+                    # Fallback
+                    c = 0
+                    peak_contexts.append(c)
+                    assigned_contexts.add(c)
+                    continue
+
+                # Score pro Kontext = max Verantwortung im Fenster
+                scores = np.nanmax(segment, axis=0)
+
+                # Bereits zugeordnete Kontexte deaktivieren, damit jeder Peak eine neue Farbe bekommt
+                scores_masked = scores.copy()
+                for c_old in assigned_contexts:
+                    if 0 <= c_old < scores_masked.size:
+                        scores_masked[c_old] = -np.inf
+
+                # Falls alle maskiert/ungültig sind -> ohne Maske fallback
+                if not np.any(np.isfinite(scores_masked)):
+                    c = int(np.nanargmax(scores))
+                else:
+                    c = int(np.nanargmax(scores_masked))
+
+                peak_contexts.append(c)
+                assigned_contexts.add(c)
+
+            print("peak -> context mapping:", list(zip(peak_idx.tolist(), peak_contexts)))
+
+            point_colors = [ctx_colors[c % ctx_colors.shape[0], :] for c in peak_contexts]
+
+            # 3) Grössere farbige Punkte oben auf den Linien
+            ax[1].scatter(
+                peak_idx, peak_y,
+                c=point_colors,
+                s=70,                 # <- größer (z.B. 60, 70, 90)
+                zorder=3,
+                edgecolors="none",
+                clip_on=False
+            )
+
+            # Optional: dünne Basislinie bei 0
+            ax[1].axhline(0, color="0.7", linewidth=0.8, zorder=0)
+
+            # Achsenformatierung
+            ax[1].set_xlim(-1, T)     # -1 damit Peak bei t=0 nicht abgeschnitten wirkt
             ax[1].set_ylim(-0.1, 1.1)
-            ax[1].set_xticks([0, num_trials])
+            ax[1].set_xticks([0, T])
             ax[1].set_yticks([0, 1])
             ax[1].set_xlabel("trials")
-            ax[1].set_ylabel("novel context responsibility")
-            
-            fig.savefig(os.path.join(self.fig_dir, "responsibilities.png"))
+            ax[1].set_ylabel("novel context responsibility")       
+
+            fig.tight_layout()
+            fig.savefig(os.path.join(self.fig_dir, "responsibilities.png"), dpi=150)
             
         if self.plot_stationary_probabilities:
             fig, ax = plt.subplots(1, 1, figsize=(5, 5))
@@ -1954,8 +2174,8 @@ class COIN:
                 ax[from_context].set_title(f"from context {from_context}")
                 ax[from_context].set_xlim(0, num_trials)
                 ax[from_context].set_ylim(-0.1, 1.1)
-                ax[from_context].set_xtick([0, num_trials])
-                ax[from_context].set_ytick([0, 1])
+                ax[from_context].set_xticks([0, num_trials])
+                ax[from_context].set_yticks([0, 1])
                 ax[from_context].set_xlabel("trials")
                 ax[from_context].set_ylabel("local transition probability")
                 ax[from_context].legend()
@@ -1964,9 +2184,20 @@ class COIN:
                 
         if self.plot_global_cue_probabilities:
             fig, ax = plt.subplots(1, 1, figsize=(5, 5))
-            ax.plot(P["global_cue_probabilities"][:, -1], color=colors["new_context"][0], linewidth=lw, label="novel cue")
-            for cue in range(np.max(self.cues)):
+
+            num_trials = len(self.perturbations)
+
+            # dynamische novel-curve
+            novel_curve = np.full(num_trials, np.nan)
+            for t in range(num_trials):
+                m = int(np.max(self.cues[: t + 1]))
+                novel_curve[t] = P["global_cue_probabilities"][t, m + 1]
+
+            ax.plot(novel_curve, color=colors["new_context"][0], linewidth=lw, label="novel cue")
+
+            for cue in range(int(np.max(self.cues)) + 1):
                 ax.plot(P["global_cue_probabilities"][:, cue], color=colors["cues"][cue, :], linewidth=lw, label=f"cue {cue}")
+
             ax.set_xlim(0, num_trials)
             ax.set_ylim(-0.1, 1.1)
             ax.set_xticks([0, num_trials])
@@ -1974,28 +2205,52 @@ class COIN:
             ax.set_xlabel("trials")
             ax.set_ylabel("global cue probability")
             ax.legend()
-            
+
             fig.savefig(os.path.join(self.fig_dir, "global_cue_probabilities.png"))
         
         if self.plot_local_cue_probabilities:
-            fig, ax = plt.subplots(
-                1, np.max(P["mode_number_of_contexts"]), figsize=(6*np.max(P["mode_number_of_contexts"]), 5), 
-            )
-            for context in range(np.max(P["mode_number_of_contexts"])):
-                ax[context].plot(P["local_cue_probabilities"][context, -1, :], color=colors["new_context"][0], linewidth=lw, label="novel context")
-                for cue in range(np.max(self.cues)):
-                    ax[context].plot(P["local_cue_probabilities"][context, cue, :], color=colors["cues"][cue, :], linewidth=lw, label=f"cue {cue}")
+            n_ctx = int(np.nanmax(P["mode_number_of_contexts"]))
+            fig, ax = plt.subplots(1, n_ctx, figsize=(6 * n_ctx, 5))
+            if n_ctx == 1:
+                ax = [ax]
+
+            n_cues_obs = int(np.max(self.cues)) + 1  # beobachtete cues: 0..max
+
+            for context in range(n_ctx):
+                # dynamische novel-curve: pro t den Slot (m(t)+1) nehmen
+                novel_curve = np.full(num_trials, np.nan)
+                for t in range(num_trials):
+                    m = int(np.max(self.cues[: t + 1]))
+                    novel_curve[t] = P["local_cue_probabilities"][context, m + 1, t]
+
+                ax[context].plot(
+                    novel_curve,
+                    color=colors["new_context"][0],
+                    linewidth=lw,
+                    label="novel cue",
+                )
+
+                # fixe, beobachtete cues
+                for cue in range(n_cues_obs):
+                    ax[context].plot(
+                        P["local_cue_probabilities"][context, cue, :],
+                        color=colors["cues"][cue, :],
+                        linewidth=lw,
+                        label=f"cue {cue}",
+                    )
+
                 ax[context].set_title(f"context {context}")
-                ax[context].set_xlim(0, num_trials)
+                ax[context].set_xlim(0, num_trials - 1)
                 ax[context].set_ylim(-0.1, 1.1)
-                ax[context].set_xticks([0, num_trials])
+                ax[context].set_xticks([0, num_trials - 1])
                 ax[context].set_yticks([0, 1])
                 ax[context].set_xlabel("trials")
                 ax[context].set_ylabel("local cue probability")
                 ax[context].legend()
-            
-            fig.savefig(os.path.join(self.fig_dir, "local_cue_probabilities.png"))
-        
+
+            fig.tight_layout()
+            fig.savefig(os.path.join(self.fig_dir, "local_cue_probabilities.png"), dpi=150)
+
         if self.plot_state:
             fig, ax = plt.subplots(1, 1, figsize=(5, 5))
             y_lims = [self.state_values[0], self.state_values[-1]]
@@ -2050,20 +2305,7 @@ class COIN:
             
             fig.savefig(os.path.join(self.fig_dir, "average_bias.png"))
         
-        if self.plot_state_feedback:
-            fig, ax = plt.subplots(1, 1, figsize=(5, 5))
-            y_lims = [self.state_feedback_values[0], self.state_feedback_values[-1]]
-            y_ticks = [-1, 0, 1]
-            self.plot_image(P["state_feedback"], y_lims, y_ticks, colors["marginal"], ax=ax)
-            n_pixels = len(self.state_feedback_values)
-            ax.plot(self.map_to_pixel_space(n_pixels, y_lims, P["average_state_feedback"]), color=colors["mean_of_marginal"], linewidth=lw)
-            ax.set_xticks([0, num_trials-1])
-            ax.set_xticklabels([1, num_trials])
-            ax.set_xlim([0, num_trials-1])
-            ax.set_xlabel("trials")
-            ax.set_ylabel("state feedback")
-            
-            fig.savefig(os.path.join(self.fig_dir, "state_feedback.png"))
+
             
         if self.plot_explicit_component:
             fig, ax = plt.subplots(1, 1, figsize=(5, 5))
@@ -2091,7 +2333,7 @@ class COIN:
         
         if self.plot_Kalman_gain_given_cstar1:
             fig, ax = plt.subplots(1, 1, figsize=(5, 5))
-            ax.plot(P["Kalman_gain_given_cstar1"], color="k", linwidth=lw)
+            ax.plot(P["Kalman_gain_given_cstar1"], color="k", linewidth=lw)
             ax.set_xlim(0, num_trials)
             ax.set_ylim(-0.1, 1.1)
             ax.set_xticks([0, num_trials])
@@ -2104,7 +2346,7 @@ class COIN:
         
         if self.plot_predicted_probability_cstar1:
             fig, ax = plt.subplots(1, 1, figsize=(5, 5))
-            ax.plot(P["predicted_probability_cstar1"], color="k", linwidth=lw)
+            ax.plot(P["predicted_probability_cstar1"], color="k", linewidth=lw)
             ax.set_xlim(0, num_trials)
             ax.set_ylim(-0.1, 1.1)
             ax.set_xticks([0, num_trials])
@@ -2116,20 +2358,20 @@ class COIN:
             fig.savefig(os.path.join(self.fig_dir, "predicted_probability_cstar1.png"))
         
         if self.plot_state_given_cstar1:
-            ax.plot(P["state_given_cstar1"], color="k", linwidth=lw)
+            fig, ax = plt.subplots(1, 1, figsize=(5, 5))
+            ax.plot(P["state_given_cstar1"], color="k", linewidth=lw)
             ax.set_xlim(0, num_trials)
-            ax.set_ylim(-0.1, 1.1)
+            ax.set_ylim(self.state_values[0], self.state_values[-1])
             ax.set_xticks([0, num_trials])
-            ax.set_yticks([-1, 0, 1])
+            ax.set_yticks([self.state_values[0], 0, self.state_values[-1]])
             ax.set_xlabel("trials")
             ax.set_ylabel("E[state|c^*]")
             ax.set_title("c^* is the context with the highest responsibility")
-            
             fig.savefig(os.path.join(self.fig_dir, "state_given_cstar1.png"))
             
         if self.plot_Kalman_gain_given_cstar2:
             fig, ax = plt.subplots(1, 1, figsize=(5, 5))
-            ax.plot(P["Kalman_gain_given_cstar2"], color="k", linwidth=lw)
+            ax.plot(P["Kalman_gain_given_cstar2"], color="k", linewidth=lw)
             ax.set_xlim(0, num_trials)
             ax.set_ylim(-0.1, 1.1)
             ax.set_xticks([0, num_trials])
@@ -2141,7 +2383,7 @@ class COIN:
             fig.savefig(os.path.join(self.fig_dir, "Kalman_gain_given_cstar2.png"))
         
         if self.plot_state_given_cstar2:
-            ax.plot(P["state_given_cstar2"], color="k", linwidth=lw)
+            ax.plot(P["state_given_cstar2"], color="k", linewidth=lw)
             ax.set_xlim(0, num_trials)
             ax.set_ylim(-0.1, 1.1)
             ax.set_xticks([0, num_trials])
@@ -2154,7 +2396,7 @@ class COIN:
         
         if self.plot_predicted_probability_cstar3:
             fig, ax = plt.subplots(1, 1, figsize=(5, 5))
-            ax.plot(P["predicted_probability_cstar3"], color="k", linwidth=lw)
+            ax.plot(P["predicted_probability_cstar3"], color="k", linewidth=lw)
             ax.set_xlim(0, num_trials)
             ax.set_ylim(-0.1, 1.1)
             ax.set_xticks([0, num_trials])
@@ -2166,7 +2408,7 @@ class COIN:
             fig.savefig(os.path.join(self.fig_dir, "predicted_probability_cstar3.png"))
         
         if self.plot_state_given_cstar3:
-            ax.plot(P["state_given_cstar3"], color="k", linwidth=lw)
+            ax.plot(P["state_given_cstar3"], color="k", linewidth=lw)
             ax.set_xlim(0, num_trials)
             ax.set_ylim(-0.1, 1.1)
             ax.set_xticks([0, num_trials])
@@ -2234,8 +2476,115 @@ class COIN:
         C["marginal"] = [[208/255, 149/255, 213/255]]
         C["mean_of_marginal"] = [54/255, 204/255, 255/255]
         if (self.cues is not None) and len(self.cues) > 0:
-            # TODO: verify this!
-            C["cues"] = get_cmap("copper", np.max(self.cues))
+            n_cues_obs = int(np.max(self.cues)) + 1   # beobachtete cues (0..max)
+            cmap = get_cmap("copper", n_cues_obs)
+            C["cues"] = np.array([cmap(i)[:3] for i in range(n_cues_obs)])  # RGB array, indexierbar                        
 
         return C
     
+    def plot_adaptation_and_context_colored_feedback(
+        self,
+        S: Dict[str, Any],
+        run: int = 0,
+        filename: Optional[str] = None,
+        adaptation_key: str = "motor_output",  # oder "average_state", falls gespeichert
+        feedback_key: str = "state_feedback",
+        lw_adapt: float = 3.0,
+        lw_fb: float = 2.5,
+    ):
+        if filename is None:
+            filename = os.path.join(self.fig_dir, "adaptation_context_colored_feedback.png")
+
+        # --- Adaptation & Feedback aus Run holen ---
+        run_data = S["runs"][run]
+        adapt = np.asarray(run_data.get(adaptation_key))
+        if adapt is None:
+            raise KeyError(f"{adaptation_key} nicht in S['runs'][{run}] vorhanden.")
+
+        fb = np.asarray(run_data.get(feedback_key))
+        if fb is None:
+            raise KeyError(f"{feedback_key} nicht in S['runs'][{run}] vorhanden.")
+
+        T = len(self.perturbations)
+        adapt = adapt[:T]
+        fb = fb[:T]
+
+        # --- c* pro Trial bestimmen (bevorzugt relabelte Responsibilities aus S['plots']) ---
+        if ("plots" in S) and ("known_context_responsibilities" in S["plots"]):
+            R = np.asarray(S["plots"]["known_context_responsibilities"])
+
+            # robust squeeze: manchmal kommt (1, T, K) statt (T, K)
+            if R.ndim == 3 and R.shape[0] == 1:
+                R = R[0]
+            if R.ndim != 2:
+                raise ValueError(f"known_context_responsibilities hat unerwartete Form: {R.shape}")
+
+            R = R[:T, :]
+            R_safe = R.copy()
+            R_safe[~np.isfinite(R_safe)] = -np.inf
+
+            has_valid = np.any(np.isfinite(R), axis=1)
+            cstar = np.argmax(R_safe, axis=1)          # 0..K-1
+            cstar[~has_valid] = -1                     # keine gültige responsibility
+        else:
+            # Fallback: aus run0["responsibilities"] mitteln (kann schlechter sein wegen Label-Swaps)
+            if "responsibilities" not in run_data:
+                raise KeyError("Weder S['plots']['known_context_responsibilities'] noch run responsibilities vorhanden.")
+            Rraw = np.asarray(run_data["responsibilities"])  # (C+1, particles, T) typischerweise
+            Rm = np.nanmean(Rraw, axis=1)                    # (C+1, T)
+            Rm = Rm[:-1, :T].T                               # (T, C) ohne novel-slot
+            Rm_safe = Rm.copy()
+            Rm_safe[~np.isfinite(Rm_safe)] = -np.inf
+            has_valid = np.any(np.isfinite(Rm), axis=1)
+            cstar = np.argmax(Rm_safe, axis=1)
+            cstar[~has_valid] = -1
+
+        # --- Farben (Kontextfarben aus self.colors()) ---
+        ctx_colors = np.asarray(self.colors()["contexts"])
+        default_grey = np.array([0.6, 0.6, 0.6])
+
+        # --- Figure ---
+        fig, ax = plt.subplots(1, 1, figsize=(7, 4))
+
+        # Adaptation in hellblau
+        ax.plot(adapt, color="lightskyblue", linewidth=lw_adapt, label="Adaptation = mean state")
+
+        # State feedback: nur farbige Punkte (keine Linien)
+        x = np.arange(T)
+        y = fb
+
+        valid = np.isfinite(y) & (cstar >= 0)
+
+        # pro Kontext separat plotten -> sauberer und legend-kompatibel
+        for c in np.unique(cstar[valid]):
+            mask = valid & (cstar == c)
+            ax.scatter(
+                x[mask],
+                y[mask],
+                s=12,                 # Punktgrösse
+                alpha=0.9,
+                color=ctx_colors[c % len(ctx_colors)],
+                edgecolors="none",
+            )
+
+        # Achsen
+        ax.set_xlim(0, T - 1)
+        ax.set_xlabel("trials")
+        ax.set_ylabel("State")
+
+        # sinnvolle y-lims: am State-Raum orientieren, wenn vorhanden
+        if self.state_values is not None:
+            ax.set_ylim(self.state_values[0], self.state_values[-1])
+
+        # Legend: nur die tatsächlich verwendeten Kontexte anzeigen
+        used = sorted(set(cstar[cstar >= 0].tolist()))
+        handles = [Line2D([0], [0], color="lightskyblue", linewidth=lw_adapt, label="Adaptation = mean state")]
+        for c in used:
+            handles.append(Line2D([0], [0], color=ctx_colors[c % len(ctx_colors)], linewidth=lw_fb, label=f"context {c+1}"))
+        ax.legend(handles=handles, loc="upper left", frameon=False)
+
+        fig.tight_layout()
+        fig.savefig(filename, dpi=150)
+        plt.close(fig)
+
+        return filename

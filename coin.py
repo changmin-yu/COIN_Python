@@ -1831,9 +1831,9 @@ class COIN:
             P["novel_context_responsibility"] = P["responsibilities"][..., -1]
             P["known_context_responsibilities"] = P["responsibilities"][..., :-1]
 
-            print("responsibilities shape:", np.asarray(P["responsibilities"]).shape)
-            print("known shape:", np.asarray(P["known_context_responsibilities"]).shape)
-            print("novel shape:", np.asarray(P["novel_context_responsibility"]).shape)
+            #print("responsibilities shape:", np.asarray(P["responsibilities"]).shape)
+            #print("known shape:", np.asarray(P["known_context_responsibilities"]).shape)
+            #print("novel shape:", np.asarray(P["novel_context_responsibility"]).shape)
  #           P["novel_context_responsibility"] = P["responsibilities"][:, -1]
  #           P["known_context_responsibilities"] = P["responsibilities"][:, :-1]
         if self.plot_stationary_probabilities:
@@ -1941,10 +1941,10 @@ class COIN:
             known = np.asarray(P["known_context_responsibilities"])
             novel = np.asarray(P["novel_context_responsibility"])
 
-            print("raw known shape:", known.shape)
-            print("raw novel shape:", novel.shape)
-            print("novel raw shape:", novel.shape)
-            print("novel raw:", novel)
+            #print("raw known shape:", known.shape)
+            ##print("raw novel shape:", novel.shape)
+            #print("novel raw shape:", novel.shape)
+            #print("novel raw:", novel)
 
             # --- known: auf (trials, contexts) bringen ---
             if known.ndim == 3:
@@ -1961,7 +1961,7 @@ class COIN:
                 # heuristisch: wenige Kontexte, viele Trials
                 known = known.T
 
-            print("known normalized shape:", known.shape)
+            #print("known normalized shape:", known.shape)
 
             # --- novel: auf (trials,) bringen ---
             if novel.ndim == 3:
@@ -1969,7 +1969,7 @@ class COIN:
                     novel = novel[0]
             novel = np.squeeze(novel)
 
-            print("novel normalized shape:", np.shape(novel))
+            #print("novel normalized shape:", np.shape(novel))
 
             # Anzahl Trials aus den Daten nehmen (bei dir 339, nicht 340)
             num_trials_plot = known.shape[0]
@@ -1985,7 +1985,7 @@ class COIN:
             if n_ctx_plot == 0 and known.shape[1] > 0:
                 n_ctx_plot = known.shape[1]
 
-            print("n_ctx_mode:", n_ctx_mode, "| n_ctx_plot:", n_ctx_plot)
+            #print("n_ctx_mode:", n_ctx_mode, "| n_ctx_plot:", n_ctx_plot)
 
             # known responsibilities plotten
             for context in range(n_ctx_plot):
@@ -2017,7 +2017,7 @@ class COIN:
             dm = np.diff(mnc, prepend=0)
             peak_idx = np.where(dm > 0)[0]
 
-            print("memory creation peaks at trials:", peak_idx)
+            #print("memory creation peaks at trials:", peak_idx)
 
             # 1) Graue vertikale Linien
             peak_y = np.ones(len(peak_idx), dtype=float)
@@ -2064,7 +2064,7 @@ class COIN:
                 peak_contexts.append(c)
                 assigned_contexts.add(c)
 
-            print("peak -> context mapping:", list(zip(peak_idx.tolist(), peak_contexts)))
+            #print("peak -> context mapping:", list(zip(peak_idx.tolist(), peak_contexts)))
 
             point_colors = [ctx_colors[c % ctx_colors.shape[0], :] for c in peak_contexts]
 
